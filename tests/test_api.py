@@ -3,8 +3,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
+import pytest
 from sla_breach_radar import db
 
 
@@ -41,6 +43,7 @@ def test_dashboard_smoke(client):
     assert css.status_code == 200
     assert js.status_code == 200
     assert "cdn" not in response.text.lower()
+    assert "parsed.detail" in js.text
 
 
 def test_webhook_creates_ticket_and_is_idempotent(client):
@@ -129,7 +132,8 @@ def test_api_respond_and_resolve(client, app, frozen_now):
     assert resolved.json()["ticket"]["sla"]["status"] == "met"
 
 
-def test_filters_search_and_urgency_sort(client, app, frozen_now):
+def test_filters_search_and_urgency_sort(client, app, frozen_now, monkeypatch):
+    monkeypatch.setenv("SLA_ENABLE_DEMO_SEED", "true")
     app.state.clock = lambda: frozen_now
     client.post("/api/demo/seed")
     listing = client.get("/api/tickets").json()["tickets"]
@@ -154,7 +158,8 @@ def test_filters_search_and_urgency_sort(client, app, frozen_now):
     assert all("Northwind" in ticket["customer"] for ticket in search)
 
 
-def test_summary_and_markdown_export(client, app, frozen_now):
+def test_summary_and_markdown_export(client, app, frozen_now, monkeypatch):
+    monkeypatch.setenv("SLA_ENABLE_DEMO_SEED", "true")
     app.state.clock = lambda: frozen_now
     client.post("/api/demo/seed")
     summary = client.get("/api/summary").json()
@@ -244,3 +249,132 @@ def test_missing_ticket_returns_404(client):
 def test_invalid_filters_are_rejected(client):
     assert client.get("/api/tickets", params={"priority": "P9"}).status_code == 422
     assert client.get("/api/tickets", params={"sla_status": "late"}).status_code == 422
+
+
+def _seed_disabled_detail(response) -> None:
+    assert response.status_code == 403
+    detail = response.json()["detail"]
+    assert "SLA_ENABLE_DEMO_SEED=true" in detail
+    assert "disabled" in detail.lower()
+
+
+def test_demo_seed_disabled_by_default_leaves_tickets_untouched(client, monkeypatch):
+    monkeypatch.delenv("SLA_ENABLE_DEMO_SEED", raising=False)
+    monkeypatch.delenv("SLA_WEBHOOK_SECRET", raising=False)
+    created = client.post("/api/webhooks/tickets", json=create_payload(external_id="NW-KEEP"))
+    assert created.status_code == 200
+    ticket_id = created.json()["ticket"]["id"]
+
+    denied = client.post("/api/demo/seed")
+    _seed_disabled_detail(denied)
+
+    listing = client.get("/api/tickets").json()
+    assert listing["count"] == 1
+    assert listing["tickets"][0]["id"] == ticket_id
+    assert listing["tickets"][0]["external_id"] == "NW-KEEP"
+
+
+def test_demo_seed_disabled_when_webhook_secret_configured(client, monkeypatch):
+    monkeypatch.delenv("SLA_ENABLE_DEMO_SEED", raising=False)
+    monkeypatch.setenv("SLA_WEBHOOK_SECRET", "demo-secret")
+    payload = create_payload(external_id="NW-KEEP-SECRET")
+    raw = json.dumps(payload).encode("utf-8")
+    digest = hmac.new(b"demo-secret", raw, hashlib.sha256).hexdigest()
+    created = client.post(
+        "/api/webhooks/tickets",
+        content=raw,
+        headers={
+            "Content-Type": "application/json",
+            "X-SLA-Signature": f"sha256={digest}",
+        },
+    )
+    assert created.status_code == 200
+
+    denied = client.post("/api/demo/seed")
+    _seed_disabled_detail(denied)
+
+    listing = client.get("/api/tickets").json()
+    assert listing["count"] == 1
+    assert listing["tickets"][0]["external_id"] == "NW-KEEP-SECRET"
+
+
+@pytest.mark.parametrize("flag", ["1", "true", "YES", "True"])
+def test_demo_seed_succeeds_when_explicitly_enabled(client, monkeypatch, flag):
+    monkeypatch.setenv("SLA_ENABLE_DEMO_SEED", flag)
+    response = client.post("/api/demo/seed")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["seeded"] == 10
+    listing = client.get("/api/tickets").json()
+    assert listing["count"] == 10
+
+
+def test_demo_seed_rejects_falsey_flag(client, monkeypatch):
+    monkeypatch.setenv("SLA_ENABLE_DEMO_SEED", "false")
+    denied = client.post("/api/demo/seed")
+    _seed_disabled_detail(denied)
+    assert client.get("/api/tickets").json()["count"] == 0
+
+
+def test_concurrent_respond_and_resolve_keep_resolved_state(client, db_path):
+    created = client.post(
+        "/api/webhooks/tickets",
+        json=create_payload(external_id="NW-RACE"),
+    )
+    ticket_id = created.json()["ticket"]["id"]
+
+    def _post(action: str):
+        return client.post(f"/api/tickets/{ticket_id}/{action}", json={})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        respond_future = pool.submit(_post, "respond")
+        resolve_future = pool.submit(_post, "resolve")
+        respond = respond_future.result()
+        resolve = resolve_future.result()
+
+    assert respond.status_code in {200, 409}
+    assert resolve.status_code == 200
+    assert respond.status_code != 500
+    assert resolve.status_code != 500
+
+    detail = client.get(f"/api/tickets/{ticket_id}")
+    assert detail.status_code == 200
+    ticket = detail.json()["ticket"]
+    events = [event["event_type"] for event in detail.json()["events"]]
+
+    assert ticket["state"] == "resolved"
+    assert ticket["resolved_at"] is not None
+    assert ticket["first_responded_at"] is not None
+    assert ticket["state"] != "responded"
+    assert "resolved" in events
+    if "responded" in events:
+        assert events.index("responded") < events.index("resolved")
+
+    with db.session(db_path) as conn:
+        stored = db.get_ticket(conn, ticket_id)
+    assert stored is not None
+    assert stored["state"] == "resolved"
+    assert stored["resolved_at"] is not None
+    assert not (stored["state"] == "responded" and stored["resolved_at"] is not None)
+
+
+def test_concurrent_respond_and_resolve_repeated(client):
+    for index in range(15):
+        created = client.post(
+            "/api/webhooks/tickets",
+            json=create_payload(external_id=f"NW-RACE-{index}"),
+        )
+        ticket_id = created.json()["ticket"]["id"]
+
+        def _post(action: str, current_id: int = ticket_id):
+            return client.post(f"/api/tickets/{current_id}/{action}", json={})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(_post, "respond"), pool.submit(_post, "resolve")]
+            responses = [future.result() for future in futures]
+
+        assert all(response.status_code != 500 for response in responses)
+        ticket = client.get(f"/api/tickets/{ticket_id}").json()["ticket"]
+        assert ticket["state"] == "resolved"
+        assert ticket["resolved_at"] is not None
+        assert not (ticket["state"] == "responded" and ticket["resolved_at"] is not None)

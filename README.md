@@ -25,6 +25,7 @@ Webhook / REST client
 - Webhook ingestion is idempotent on `external_id`. Duplicate `created` deliveries return the existing ticket.
 - `SLA_RADAR_DB_PATH` selects the SQLite file (default `./sla_radar.db`) so tests can isolate state.
 - `SLA_WEBHOOK_SECRET` enables `X-SLA-Signature` HMAC-SHA256 verification. Local demo mode runs without a secret.
+- `POST /api/demo/seed` is disabled by default. Set `SLA_ENABLE_DEMO_SEED=true` to allow local demo seeding.
 
 ## SLA policy
 
@@ -55,16 +56,19 @@ Each ticket includes remaining/overdue minutes, the next deadline timestamp, and
 python -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
+export SLA_ENABLE_DEMO_SEED=true
 uvicorn sla_breach_radar.app:app --reload --host 0.0.0.0 --port 8000
 ```
 
 Open [http://127.0.0.1:8000](http://127.0.0.1:8000) and click **Seed Sample Tickets**.
+Demo seeding stays disabled until `SLA_ENABLE_DEMO_SEED` is set to `1`, `true`, or `yes`.
 
 Optional environment variables:
 
 ```bash
 export SLA_RADAR_DB_PATH=./sla_radar.db
 export SLA_WEBHOOK_SECRET=replace-me
+export SLA_ENABLE_DEMO_SEED=true
 ```
 
 ## API
@@ -80,7 +84,7 @@ export SLA_WEBHOOK_SECRET=replace-me
 | `POST` | `/api/tickets/{ticket_id}/resolve` | Resolve a ticket |
 | `GET` | `/api/summary` | Counts by status/priority plus top escalations |
 | `GET` | `/api/export/summary.md` | Markdown shift-handoff report |
-| `POST` | `/api/demo/seed` | Reset and load fictional sample tickets |
+| `POST` | `/api/demo/seed` | Reset and load fictional sample tickets (`SLA_ENABLE_DEMO_SEED=true` required; disabled by default) |
 
 ### Create a ticket
 

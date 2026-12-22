@@ -42,11 +42,26 @@ function queryString() {
   return encoded ? `?${encoded}` : "";
 }
 
+function errorDetail(raw, status) {
+  if (!raw) {
+    return `Request failed: ${status}`;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.detail === "string" && parsed.detail.trim()) {
+      return parsed.detail;
+    }
+  } catch {
+    // Keep the raw response body when it is not JSON.
+  }
+  return raw;
+}
+
 async function fetchJson(url, options) {
   const response = await fetch(url, options);
   if (!response.ok) {
     const detail = await response.text();
-    throw new Error(detail || `Request failed: ${response.status}`);
+    throw new Error(errorDetail(detail, response.status));
   }
   return response.json();
 }
@@ -109,7 +124,12 @@ async function refresh() {
 
 async function seedTickets() {
   statusEl.textContent = "Seeding fictional sample tickets…";
-  await fetchJson("/api/demo/seed", { method: "POST" });
+  try {
+    await fetchJson("/api/demo/seed", { method: "POST" });
+  } catch (error) {
+    statusEl.textContent = error.message;
+    return;
+  }
   await refresh();
 }
 
