@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SLA Breach Radar</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%231d2433'/><circle cx='16' cy='16' r='8' fill='%239b2335'/></svg>" />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">Support Engineering · Escalation Monitor</p>
+        <h1>SLA Breach Radar</h1>
+        <p class="lede">
+          Deterministic first-response and resolution tracking for P1–P4 tickets.
+          Sample data is fictional.
+        </p>
+      </div>
+      <div class="top-actions">
+        <button id="seed-btn" class="btn primary" type="button">Seed Sample Tickets</button>
+        <a id="export-btn" class="btn" href="/api/export/summary.md">Export Markdown</a>
+      </div>
+    </header>
+
+    <main>
+      <section class="kpis" aria-label="SLA summary">
+        <article class="kpi breached">
+          <p>Breached</p>
+          <strong id="kpi-breached">0</strong>
+        </article>
+        <article class="kpi at-risk">
+          <p>At Risk</p>
+          <strong id="kpi-at-risk">0</strong>
+        </article>
+        <article class="kpi on-track">
+          <p>On Track</p>
+          <strong id="kpi-on-track">0</strong>
+        </article>
+        <article class="kpi met">
+          <p>Met</p>
+          <strong id="kpi-met">0</strong>
+        </article>
+        <article class="kpi total">
+          <p>Total</p>
+          <strong id="kpi-total">0</strong>
+        </article>
+      </section>
+
+      <section class="filters" aria-label="Ticket filters">
+        <label>
+          Priority
+          <select id="filter-priority">
+            <option value="">All</option>
+            <option value="P1">P1</option>
+            <option value="P2">P2</option>
+            <option value="P3">P3</option>
+            <option value="P4">P4</option>
+          </select>
+        </label>
+        <label>
+          SLA status
+          <select id="filter-status">
+            <option value="">All</option>
+            <option value="breached">Breached</option>
+            <option value="at_risk">At risk</option>
+            <option value="on_track">On track</option>
+            <option value="met">Met</option>
+          </select>
+        </label>
+        <label class="search">
+          Search
+          <input id="filter-q" type="search" placeholder="ID, title, customer, assignee" />
+        </label>
+        <button id="refresh-btn" class="btn" type="button">Refresh</button>
+      </section>
+
+      <p id="status-line" class="status-line" role="status">Loading tickets…</p>
+
+      <section class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Ticket</th>
+              <th>Priority</th>
+              <th>SLA</th>
+              <th>State</th>
+              <th>Remaining</th>
+              <th>Escalation reason</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="ticket-rows">
+            <tr>
+              <td colspan="7" class="empty">No tickets loaded.</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+    </main>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>
