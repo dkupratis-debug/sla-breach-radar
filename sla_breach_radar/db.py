@@ -14,6 +14,7 @@ from typing import Any
 from sla_breach_radar.sla import isoformat_utc, parse_datetime
 
 DEFAULT_DB_PATH = "./sla_radar.db"
+BUSY_TIMEOUT_MS = 5000
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tickets (
@@ -63,9 +64,14 @@ def connect(db_path: str | None = None) -> sqlite3.Connection:
     path = get_db_path(db_path)
     if path != ":memory:":
         _ensure_parent(path)
-    conn = sqlite3.connect(path, check_same_thread=False)
+    conn = sqlite3.connect(
+        path,
+        check_same_thread=False,
+        timeout=BUSY_TIMEOUT_MS / 1000,
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
     return conn
 
 
@@ -76,13 +82,30 @@ def init_db(db_path: str | None = None) -> None:
 
 
 @contextmanager
-def session(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
+def session(
+    db_path: str | None = None,
+    *,
+    immediate: bool = False,
+) -> Iterator[sqlite3.Connection]:
     conn = connect(db_path)
     try:
+        if immediate:
+            # Autocommit mode so BEGIN IMMEDIATE / COMMIT / ROLLBACK are explicit.
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
-        conn.commit()
+        if immediate:
+            conn.execute("COMMIT")
+        else:
+            conn.commit()
     except Exception:
-        conn.rollback()
+        if immediate:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        else:
+            conn.rollback()
         raise
     finally:
         conn.close()

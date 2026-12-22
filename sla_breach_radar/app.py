@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -31,6 +32,15 @@ from sla_breach_radar.sla import (
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 TICKET_STATES = ("open", "responded", "resolved")
 WebhookEvent = Literal["created", "responded", "resolved", "priority_changed"]
+DEMO_SEED_TRUTHY = {"1", "true", "yes"}
+DEMO_SEED_DISABLED_DETAIL = (
+    "Demo seeding is disabled unless SLA_ENABLE_DEMO_SEED=true is set."
+)
+
+
+def demo_seed_enabled() -> bool:
+    value = os.environ.get("SLA_ENABLE_DEMO_SEED", "").strip().lower()
+    return value in DEMO_SEED_TRUTHY
 
 
 class WebhookPayload(BaseModel):
@@ -226,17 +236,23 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 status_code=422,
                 detail="created events require title and priority",
             )
-        ticket = db.insert_ticket(
-            conn,
-            external_id=payload.external_id,
-            title=payload.title.strip(),
-            description=(payload.description or "").strip(),
-            priority=payload.priority,
-            sla_mode=payload.sla_mode or "24x7",
-            customer=(payload.customer or "").strip(),
-            assignee=(payload.assignee or "").strip(),
-            created_at=occurred_at,
-        )
+        try:
+            ticket = db.insert_ticket(
+                conn,
+                external_id=payload.external_id,
+                title=payload.title.strip(),
+                description=(payload.description or "").strip(),
+                priority=payload.priority,
+                sla_mode=payload.sla_mode or "24x7",
+                customer=(payload.customer or "").strip(),
+                assignee=(payload.assignee or "").strip(),
+                created_at=occurred_at,
+            )
+        except sqlite3.IntegrityError:
+            existing = db.get_ticket_by_external_id(conn, payload.external_id)
+            if existing is not None:
+                return existing, False
+            raise
         db.add_event(
             conn,
             ticket_id=ticket["id"],
@@ -254,20 +270,21 @@ def create_app(db_path: str | None = None) -> FastAPI:
         source: str,
         payload: dict[str, Any],
     ) -> dict[str, Any]:
-        if ticket["state"] == "resolved":
+        current = db.get_ticket(conn, ticket["id"]) or ticket
+        if current["state"] == "resolved" or current["resolved_at"] is not None:
             raise HTTPException(status_code=409, detail="Resolved tickets cannot be responded to")
-        if ticket["first_responded_at"] is not None:
-            return ticket
+        if current["first_responded_at"] is not None:
+            return current
         updated = db.update_ticket(
             conn,
-            ticket["id"],
+            current["id"],
             first_responded_at=occurred_at,
             state="responded",
             updated_at=occurred_at,
         )
         db.add_event(
             conn,
-            ticket_id=ticket["id"],
+            ticket_id=current["id"],
             event_type="responded",
             source=source,
             payload=payload,
@@ -282,19 +299,20 @@ def create_app(db_path: str | None = None) -> FastAPI:
         source: str,
         payload: dict[str, Any],
     ) -> dict[str, Any]:
-        if ticket["state"] == "resolved":
-            return ticket
+        current = db.get_ticket(conn, ticket["id"]) or ticket
+        if current["state"] == "resolved" or current["resolved_at"] is not None:
+            return current
         fields: dict[str, Any] = {
             "resolved_at": occurred_at,
             "state": "resolved",
             "updated_at": occurred_at,
         }
-        if ticket["first_responded_at"] is None:
+        if current["first_responded_at"] is None:
             fields["first_responded_at"] = occurred_at
-        updated = db.update_ticket(conn, ticket["id"], **fields)
+        updated = db.update_ticket(conn, current["id"], **fields)
         db.add_event(
             conn,
-            ticket_id=ticket["id"],
+            ticket_id=current["id"],
             event_type="resolved",
             source=source,
             payload=payload,
@@ -310,17 +328,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         if not payload.priority:
             raise HTTPException(status_code=422, detail="priority_changed events require priority")
-        if ticket["priority"] == payload.priority:
-            return ticket
+        current = db.get_ticket(conn, ticket["id"]) or ticket
+        if current["priority"] == payload.priority:
+            return current
         updated = db.update_ticket(
             conn,
-            ticket["id"],
+            current["id"],
             priority=payload.priority,
             updated_at=occurred_at,
         )
         db.add_event(
             conn,
-            ticket_id=ticket["id"],
+            ticket_id=current["id"],
             event_type="priority_changed",
             source="webhook",
             payload=payload.model_dump(mode="json"),
@@ -354,7 +373,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
         occurred_at = ensure_utc(payload.occurred_at) if payload.occurred_at else now()
         created = False
-        with db.session(resolved_db_path) as conn:
+        with db.session(resolved_db_path, immediate=True) as conn:
             if payload.event == "created":
                 ticket, created = apply_created(conn, payload, occurred_at)
             else:
@@ -429,7 +448,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def respond_ticket(ticket_id: int, payload: ActionPayload | None = None) -> dict[str, Any]:
         payload = payload or ActionPayload()
         occurred_at = ensure_utc(payload.occurred_at) if payload.occurred_at else now()
-        with db.session(resolved_db_path) as conn:
+        with db.session(resolved_db_path, immediate=True) as conn:
             ticket = db.get_ticket(conn, ticket_id)
             if ticket is None:
                 raise HTTPException(status_code=404, detail="Ticket not found")
@@ -446,7 +465,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def resolve_ticket(ticket_id: int, payload: ActionPayload | None = None) -> dict[str, Any]:
         payload = payload or ActionPayload()
         occurred_at = ensure_utc(payload.occurred_at) if payload.occurred_at else now()
-        with db.session(resolved_db_path) as conn:
+        with db.session(resolved_db_path, immediate=True) as conn:
             ticket = db.get_ticket(conn, ticket_id)
             if ticket is None:
                 raise HTTPException(status_code=404, detail="Ticket not found")
@@ -483,9 +502,11 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     @app.post("/api/demo/seed")
     def seed_demo() -> dict[str, Any]:
+        if not demo_seed_enabled():
+            raise HTTPException(status_code=403, detail=DEMO_SEED_DISABLED_DETAIL)
         current = now()
         samples = sample_tickets(current)
-        with db.session(resolved_db_path) as conn:
+        with db.session(resolved_db_path, immediate=True) as conn:
             db.reset_all(conn)
             for sample in samples:
                 ticket = db.insert_ticket(

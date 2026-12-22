@@ -22,3 +22,5 @@ You should receive an acknowledgement within 7 days. Please give a reasonable wi
 ## Scope notes
 
 This project is a portfolio SLA tracker. Demo webhook ingestion can run without `SLA_WEBHOOK_SECRET` for local use. Production-style deployments should set `SLA_WEBHOOK_SECRET` so `X-SLA-Signature` HMAC-SHA256 verification is enforced.
+
+`POST /api/demo/seed` deletes all tickets and audit events. The endpoint is disabled by default and returns `403 Forbidden` unless `SLA_ENABLE_DEMO_SEED` is set to `1`, `true`, or `yes`. Configuring `SLA_WEBHOOK_SECRET` does not enable demo seeding. Leave `SLA_ENABLE_DEMO_SEED` unset outside local demos.
