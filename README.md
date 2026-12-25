@@ -7,6 +7,12 @@ FastAPI + SQLite ticket SLA tracker and escalation monitor for Support Engineeri
 
 All sample customers, assignees, and incidents in this repository are fictional.
 
+## Demo
+
+![SLA Breach Radar dashboard showing fictional P1–P4 tickets, SLA summary counts, priority and status filters, ticket response, idempotent webhook ingestion, and the Markdown shift-handoff export](assets/demo.gif)
+
+Recorded from the local FastAPI app on `127.0.0.1` with fictional demo tickets. For reduced-motion viewing, open the [static poster](assets/demo-poster.png).
+
 ## Architecture
 
 ```
