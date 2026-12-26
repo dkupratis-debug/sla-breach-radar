@@ -216,19 +216,27 @@ def business_minutes_between(start: datetime, end: datetime) -> float:
     end_utc = ensure_utc(end)
     if end_utc <= start_utc:
         return 0.0
-    current = next_business_instant(start_utc)
-    if current >= end_utc:
-        return 0.0
-    total = 0.0
-    while current < end_utc:
-        close_at = _at_close(current)
-        segment_end = min(close_at, end_utc)
-        if segment_end > current:
-            total += (segment_end - current).total_seconds() / 60.0
-        if end_utc <= close_at:
-            break
-        current = next_business_instant(close_at)
-    return total
+
+    def time_microseconds(value: datetime | time) -> int:
+        seconds = (value.hour * 60 + value.minute) * 60 + value.second
+        return seconds * 1_000_000 + value.microsecond
+
+    opening = time_microseconds(BUSINESS_START)
+    daily = time_microseconds(BUSINESS_END) - opening
+
+    def business_microseconds_before(value: datetime) -> int:
+        # The proleptic Gregorian ordinal starts on Monday. Count complete
+        # weeks and weekdays without stepping beyond the supported date range.
+        weeks, days = divmod(value.toordinal() - 1, 7)
+        total = (weeks * 5 + min(days, 5)) * daily
+        if value.weekday() < 5:
+            total += min(daily, max(0, time_microseconds(value) - opening))
+        return total
+
+    # Subtract integers before conversion so even extreme dates retain the
+    # microseconds that matter at the deadline and risk boundaries.
+    elapsed = business_microseconds_before(end_utc) - business_microseconds_before(start_utc)
+    return elapsed / 60_000_000
 
 
 def add_sla_minutes(start: datetime, minutes: float, sla_mode: SlaMode) -> datetime:
@@ -259,13 +267,14 @@ def get_policy(priority: str) -> SlaPolicy:
 def _clock_status(
     *,
     target_minutes: int,
-    remaining_minutes: int,
+    remaining_minutes: float,
+    deadline_exceeded: bool,
     completed_at: datetime | None,
     met: bool | None,
 ) -> SlaStatus:
     if completed_at is not None:
         return "met" if met else "breached"
-    if remaining_minutes < 0:
+    if deadline_exceeded:
         return "breached"
     if remaining_minutes <= target_minutes * AT_RISK_REMAINING_FRACTION:
         return "at_risk"
@@ -308,7 +317,8 @@ def _build_clock(
             overdue = 1
     status = _clock_status(
         target_minutes=target_minutes,
-        remaining_minutes=remaining_rounded,
+        remaining_minutes=remaining,
+        deadline_exceeded=evaluation_end > deadline,
         completed_at=completed_at,
         met=met,
     )
@@ -490,7 +500,7 @@ def ticket_sort_key(snapshot: SlaSnapshot, priority: str, created_at: datetime) 
     """Sort by urgency: breached, at risk, on track, then met; soonest deadline first."""
     return (
         STATUS_SORT_RANK[snapshot.status],
-        snapshot.remaining_minutes,
+        snapshot.next_deadline or datetime.max.replace(tzinfo=UTC),
         PRIORITY_SORT_RANK.get(priority, 99),
         ensure_utc(created_at),
     )

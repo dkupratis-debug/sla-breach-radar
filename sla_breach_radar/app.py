@@ -43,7 +43,21 @@ def demo_seed_enabled() -> bool:
     return value in DEMO_SEED_TRUTHY
 
 
-class WebhookPayload(BaseModel):
+class EventTimePayload(BaseModel):
+    occurred_at: datetime | None = None
+
+    @field_validator("occurred_at")
+    @classmethod
+    def validate_event_time(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        try:
+            return ensure_utc(value)
+        except OverflowError as exc:
+            raise ValueError("occurred_at must be representable in UTC") from exc
+
+
+class WebhookPayload(EventTimePayload):
     event: WebhookEvent
     external_id: str = Field(min_length=1, max_length=120)
     title: str | None = Field(default=None, max_length=300)
@@ -52,7 +66,6 @@ class WebhookPayload(BaseModel):
     sla_mode: str | None = None
     customer: str | None = Field(default=None, max_length=200)
     assignee: str | None = Field(default=None, max_length=200)
-    occurred_at: datetime | None = None
 
     @field_validator("external_id")
     @classmethod
@@ -81,8 +94,7 @@ class WebhookPayload(BaseModel):
         return value
 
 
-class ActionPayload(BaseModel):
-    occurred_at: datetime | None = None
+class ActionPayload(EventTimePayload):
     note: str | None = Field(default=None, max_length=1000)
 
 
@@ -129,6 +141,16 @@ def snapshot_for(ticket: dict[str, Any], now: datetime) -> SlaSnapshot:
         resolved_at=ticket["resolved_at"],
         now=now,
     )
+
+
+def snapshot_before_commit(ticket: dict[str, Any], now: datetime) -> SlaSnapshot:
+    """Reject an unrepresentable deadline while the mutation can still roll back."""
+    try:
+        return snapshot_for(ticket, now)
+    except OverflowError as exc:
+        raise HTTPException(
+            status_code=422, detail="Ticket timestamps and priority exceed the supported date range"
+        ) from exc
 
 
 def verify_webhook_signature(secret: str, body: bytes, header_value: str | None) -> bool:
@@ -275,6 +297,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail="Resolved tickets cannot be responded to")
         if current["first_responded_at"] is not None:
             return current
+        if occurred_at < current["created_at"]:
+            raise HTTPException(status_code=422, detail="Response cannot precede ticket creation")
         updated = db.update_ticket(
             conn,
             current["id"],
@@ -302,6 +326,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
         current = db.get_ticket(conn, ticket["id"]) or ticket
         if current["state"] == "resolved" or current["resolved_at"] is not None:
             return current
+        if occurred_at < current["created_at"]:
+            raise HTTPException(status_code=422, detail="Resolution cannot precede ticket creation")
+        if (
+            current["first_responded_at"] is not None
+            and occurred_at < current["first_responded_at"]
+        ):
+            raise HTTPException(status_code=422, detail="Resolution cannot precede first response")
         fields: dict[str, Any] = {
             "resolved_at": occurred_at,
             "state": "resolved",
@@ -371,9 +402,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        occurred_at = ensure_utc(payload.occurred_at) if payload.occurred_at else now()
         created = False
         with db.session(resolved_db_path, immediate=True) as conn:
+            occurred_at = payload.occurred_at or now()
             if payload.event == "created":
                 ticket, created = apply_created(conn, payload, occurred_at)
             else:
@@ -398,8 +429,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     )
                 else:
                     ticket = apply_priority_changed(conn, ticket, payload, occurred_at)
-
-        snapshot = snapshot_for(ticket, now())
+            snapshot = snapshot_before_commit(ticket, now())
         return {
             "created": created,
             "idempotent": payload.event == "created" and not created,
@@ -447,8 +477,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.post("/api/tickets/{ticket_id}/respond")
     def respond_ticket(ticket_id: int, payload: ActionPayload | None = None) -> dict[str, Any]:
         payload = payload or ActionPayload()
-        occurred_at = ensure_utc(payload.occurred_at) if payload.occurred_at else now()
         with db.session(resolved_db_path, immediate=True) as conn:
+            occurred_at = payload.occurred_at or now()
             ticket = db.get_ticket(conn, ticket_id)
             if ticket is None:
                 raise HTTPException(status_code=404, detail="Ticket not found")
@@ -459,13 +489,14 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "api",
                 payload.model_dump(mode="json"),
             )
-        return {"ticket": serialize_ticket(ticket, snapshot_for(ticket, now()))}
+            snapshot = snapshot_before_commit(ticket, now())
+        return {"ticket": serialize_ticket(ticket, snapshot)}
 
     @app.post("/api/tickets/{ticket_id}/resolve")
     def resolve_ticket(ticket_id: int, payload: ActionPayload | None = None) -> dict[str, Any]:
         payload = payload or ActionPayload()
-        occurred_at = ensure_utc(payload.occurred_at) if payload.occurred_at else now()
         with db.session(resolved_db_path, immediate=True) as conn:
+            occurred_at = payload.occurred_at or now()
             ticket = db.get_ticket(conn, ticket_id)
             if ticket is None:
                 raise HTTPException(status_code=404, detail="Ticket not found")
@@ -476,7 +507,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "api",
                 payload.model_dump(mode="json"),
             )
-        return {"ticket": serialize_ticket(ticket, snapshot_for(ticket, now()))}
+            snapshot = snapshot_before_commit(ticket, now())
+        return {"ticket": serialize_ticket(ticket, snapshot)}
 
     @app.get("/api/summary")
     def summary() -> dict[str, Any]:
