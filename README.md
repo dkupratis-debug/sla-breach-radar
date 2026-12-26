@@ -56,6 +56,18 @@ SLA states:
 
 Each ticket includes remaining/overdue minutes, the next deadline timestamp, and a plain-English `escalation_reason`.
 
+Risk thresholds use unrounded time; displayed minutes are rounded. Within each status,
+the queue and handoff report put the earliest actual deadline first, including when
+business-hours and 24x7 tickets share the queue.
+Elapsed business time counts complete weeks and partial days arithmetically, so
+old tickets do not require a loop through every elapsed day.
+
+Event timestamps normalize to UTC. A new response cannot precede creation, and a new
+resolution cannot precede creation or the first response. Equal instants are valid;
+repeated actions preserve their original timestamps. Dates whose UTC conversion or
+SLA deadlines exceed the supported date range return HTTP 422 without saving a
+ticket change or audit event. This validation does not repair pre-existing invalid data.
+
 ## Quickstart
 
 ```bash
